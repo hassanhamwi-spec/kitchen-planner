@@ -2029,16 +2029,17 @@ const canVision = s => !!(s && (PROVIDERS[s.p].visionOk || s.vision));
 const baseOf = s => (s.p === 'custom' ? s.base : (s.base || PROVIDERS[s.p].base)).replace(/\/+$/, '');
 
 /* ---------- state (cooldowns, dead keys) ---------- */
-let STATE = {};
+let STATE = {}, MSTATE = {};
 const sig = (s, i) => i + '|' + s.p + '|' + s.key.slice(-8) + '|' + s.model + '|' + s.base;
-const reset = () => { STATE = {}; };
+const reset = i => { if (i == null) { STATE = {}; MSTATE = {}; return; } const p = i + '|'; [STATE, MSTATE].forEach(o => Object.keys(o).forEach(k => { if (k.startsWith(p)) delete o[k]; })); };
 
 /* ---------- errors ---------- */
 function cls(status, body, headers) {
   const msg = (body && body.error && (body.error.message || body.error)) || '';
   const st = (body && body.error && body.error.status) || '';
   const ra = headers && headers.get && parseFloat(headers.get('retry-after'));
-  if (status === 401 || status === 403) return { kind: 'auth', dead: true, msg: String(msg) };
+  if (status === 401 || (status === 403 && !/flag|moderat|safety|content/i.test(String(msg)))) return { kind: 'auth', dead: true, msg: String(msg) };
+  if (status === 403) return { kind: 'badreq', msg: String(msg) };
   if (status === 402) return { kind: 'credit', dead: true, msg: String(msg) };
   if (status === 429 || status === 408) return { kind: 'rate', cool: (ra > 0 ? Math.min(ra, 600) : 90) * 1000, msg: String(msg) };
   if (status === 404) return { kind: 'model', msg: String(msg) };
@@ -2050,13 +2051,15 @@ function cls(status, body, headers) {
 const E = (o) => Object.assign(new Error(o.msg || o.kind), o);
 
 async function http(f, url, init, timeoutMs) {
-  const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = setTimeout(() => { if (ac) ac.abort(); }, timeoutMs);
-  let res;
-  try { res = await Promise.race([f(url, Object.assign({}, init, ac ? { signal: ac.signal } : {})), new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), timeoutMs + 50))]); }
-  catch (e) { clearTimeout(timer); if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) throw E({ kind: 'timeout', cool: 20000, msg: 'timeout' }); throw E({ kind: 'network', cool: 10000, msg: String(e && e.message || e) }); }
-  clearTimeout(timer);
-  let body = null; try { body = await res.json(); } catch (e) { body = null; }
+  const ac = typeof AbortController !== 'undefined' ? new AbortController() : null; let guard;
+  const deadline = new Promise((_, rej) => { guard = setTimeout(() => { if (ac) ac.abort(); rej(Object.assign(new Error('timeout'), { name: 'TimeoutError' })); }, timeoutMs); });
+  deadline.catch(() => {});
+  let res, body = null;
+  try {
+    res = await Promise.race([f(url, Object.assign({}, init, ac ? { signal: ac.signal } : {})), deadline]);
+    try { body = await Promise.race([res.json(), deadline]); } catch (e) { if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw e; body = null; }
+  } catch (e) { clearTimeout(guard); if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) throw E({ kind: 'timeout', cool: 20000, msg: 'timeout' }); throw E({ kind: 'network', cool: 10000, msg: String(e && e.message || e) }); }
+  clearTimeout(guard);
   if (!res.ok) throw E(Object.assign(cls(res.status, body, res.headers), { status: res.status }));
   return body;
 }
@@ -2064,14 +2067,14 @@ async function http(f, url, init, timeoutMs) {
 /* ---------- one provider call ---------- */
 function modelsFor(s, vision) {
   const P = PROVIDERS[s.p];
+  const order = (list, first) => { list = list.slice(); if (s.ok && list.includes(s.ok)) list = [s.ok].concat(list.filter(m => m !== s.ok)); return first ? [first].concat(list.filter(m => m !== first)) : list; };
   if (vision) {
     if (s.modelV) return [s.modelV];
-    if (P.vision.length && !s.model) return s.ok && P.vision.includes(s.ok) ? [s.ok].concat(P.vision.filter(m => m !== s.ok)) : P.vision.slice();
-    if (s.model) return [s.model];
-    return P.vision.slice();
+    if (P.vision.length) return order(P.vision, P.kind === 'gemini' ? s.model : ''); /* Gemini models all read images; Groq text models do not */
+    return s.model ? [s.model] : [];
   }
   if (s.model) return [s.model];
-  return s.ok && P.text.includes(s.ok) ? [s.ok].concat(P.text.filter(m => m !== s.ok)) : P.text.slice();
+  return order(P.text, '');
 }
 async function callGemini(s, req, f, to, model) {
   const parts = [{ text: req.user }];
@@ -2100,17 +2103,25 @@ async function callOpenAI(s, req, f, to, model) {
   if (!text) throw E({ kind: 'empty', msg: 'empty' });
   return String(text);
 }
-async function callSlot(s, req, f, to) {
-  const vision = !!req.image; const list = modelsFor(s, vision);
+async function callSlot(s, i, req, f, to, now) {
+  const list = modelsFor(s, !!req.image);
   if (!list.length) throw E({ kind: 'config', msg: 'model' });
-  let last;
+  const mkey = m => sig(s, i) + '#' + m; let last = null;
   for (let k = 0; k < list.length; k++) {
+    const m = list[k]; if (MSTATE[mkey(m)] > now()) continue;
     try {
-      const text = PROVIDERS[s.p].kind === 'gemini' ? await callGemini(s, req, f, to, list[k]) : await callOpenAI(s, req, f, to, list[k]);
-      return { text, model: list[k] };
-    } catch (e) { last = e; if (e.kind !== 'model' || k === list.length - 1) throw e; }
+      const text = PROVIDERS[s.p].kind === 'gemini' ? await callGemini(s, req, f, to, m) : await callOpenAI(s, req, f, to, m);
+      return { text, model: m };
+    } catch (e) {
+      last = e;
+      if (e.kind === 'rate') { MSTATE[mkey(m)] = now() + (e.cool || 90000); continue; }
+      if (e.kind === 'model' || e.kind === 'empty') continue;
+      throw e;
+    }
   }
-  throw last;
+  const rem = list.map(m => (MSTATE[mkey(m)] || 0) - now()).filter(x => x > 0);
+  if (rem.length === list.length) throw E({ kind: 'rate', cool: Math.min.apply(null, rem), msg: last ? (last.msg || 'quota') : 'cooling' });
+  throw last || E({ kind: 'empty', msg: 'empty' });
 }
 
 /* ---------- JSON helpers ---------- */
@@ -2124,18 +2135,19 @@ function parseJSON(text) {
 /* ---------- run with automatic fallback ---------- */
 async function run(slotsIn, req, opts) {
   opts = opts || {}; const f = opts.fetch || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null); const now = opts.now || Date.now;
-  const to = opts.timeoutMs || 30000; const slots = normSlots(slotsIn); const attempts = []; let waitMs = 0, tried = 0;
+  const to = opts.timeoutMs || 30000, t0 = now(), total = opts.totalMs || 90000; const slots = normSlots(slotsIn); const attempts = []; let waitMs = 0, tried = 0;
   if (!f) throw Object.assign(new Error('no fetch'), { code: 'nofetch', attempts });
   if (!slots.some(hasKey)) throw Object.assign(new Error('no keys'), { code: 'nokeys', attempts });
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i]; if (!hasKey(s)) continue;
+    if (tried && now() - t0 > total) { attempts.push({ i, p: s.p, kind: 'timeout' }); continue; }
     const st = STATE[sig(s, i)] || {};
     if (req.image && !canVision(s)) { attempts.push({ i, p: s.p, kind: 'novision' }); continue; }
     if (st.dead) { attempts.push({ i, p: s.p, kind: st.dead }); continue; }
     if (st.until && st.until > now()) { waitMs = Math.max(waitMs, st.until - now()); attempts.push({ i, p: s.p, kind: 'cooling' }); continue; }
     tried++;
     try {
-      const r = await callSlot(s, req, f, to);
+      const r = await callSlot(s, i, req, f, to, now);
       let data = null;
       if (req.json) { data = parseJSON(r.text); if (opts.validate) { const v = opts.validate(data); if (v && v.error) throw E({ kind: 'badjson', msg: v.error }); data = v && v.value !== undefined ? v.value : data; } }
       attempts.push({ i, p: s.p, ok: true, model: r.model });
@@ -2215,11 +2227,12 @@ function buildProject(M, design, name) {
 const OBS = ['window', 'door', 'column', 'pipe', 'outlet'];
 function validateMeasures(o) {
   if (!o || typeof o !== 'object') return { error: 'object' };
-  const wallLen = v => { const x = parseFloat(String(v).replace(',', '.')); return isFinite(x) && x > 0 && x < 30 && x % 1 !== 0 ? nn(x * 100, 50, 2500) : nn(v, 50, 2500); }; /* "3,60" can only mean metres */
+  const metre = (v, lo, hi, lim) => { const x = parseFloat(String(v).replace(',', '.')); return isFinite(x) && x > 0 && x < lim && x % 1 !== 0 ? nn(x * 100, lo, hi) : nn(v, lo, hi); };
+  const wallLen = v => metre(v, 50, 1500, 30); /* "3,60" can only mean metres */
   const walls = (Array.isArray(o.walls) ? o.walls : []).slice(0, 4).map(w => ({ len: w ? wallLen(w.len) : null, label: cut(w && w.label, 40) }));
   const obstacles = (Array.isArray(o.obstacles) ? o.obstacles : []).slice(0, 16).map(b => {
     if (!b || !OBS.includes(String(b.type))) return null; const wi = Math.round(parseFloat(b.wall)); if (!(wi >= 0 && wi < 4)) return null;
-    return { wall: wi, type: String(b.type), x: nn(b.x, 0, 2500), w: nn(b.w, 3, 500), h: nn(b.h, 3, 300), sill: nn(b.sill, 0, 300) };
+    return { wall: wi, type: String(b.type), x: metre(b.x, 0, 1500, 10), w: metre(b.w, 3, 500, 10), h: metre(b.h, 3, 300, 4), sill: metre(b.sill, 0, 300, 4) };
   }).filter(Boolean);
   if (!walls.some(w => w.len != null) && !obstacles.some(b => b.x != null || b.w != null)) return { error: 'nothing read' };
   const c = String(o.confidence || '').toLowerCase();
@@ -2263,13 +2276,13 @@ Object.assign(window.I18N.tr, {
 'ai.consent': 'Yazdığınız metin, seçtiğiniz yapay zekâ servisine internet üzerinden gönderilecek. Müşteri adı, telefon veya adres göndermeyin. Devam edilsin mi?',
 'ai.photoConsent': 'Bu fotoğraf (küçültülmüş hâliyle) yapay zekâ servisine gönderilecek. İçinde müşteri bilgisi, yüz veya özel evrak olmamalı. Gönderilsin mi?',
 'ai.review': 'Yapay zekâ taslak üretir ve yanılabilir. Ölçüleri ve fiyatı uygulamadan veya göndermeden önce kendiniz kontrol edin.',
-'ai.busy': 'Çalışıyor… (30 saniyeye kadar sürebilir)', 'ai.used': 'Kullanılan: {p} · {m}', 'ai.fellback': 'Önceki anahtar yanıt vermediği için sıradakine geçildi.',
+'ai.busy': 'Çalışıyor… Genelde birkaç saniye sürer; anahtarlar sırayla denenirse 1-2 dakikayı bulabilir.', 'ai.used': 'Kullanılan: {p} · {m}', 'ai.fellback': 'Önceki anahtar yanıt vermediği için sıradakine geçildi.',
 'ai.f1.title': '1) Yazıdan mutfak tasarımı', 'ai.f1.hint': 'Mutfağı kendi kelimelerinizle anlatın: duvar uzunlukları, buzdolabı, ocak, evye yeri… Sonuç yeni bir proje olarak açılır; mevcut projeniz değişmez.',
 'ai.f1.ph': 'Örn: L şeklinde mutfak. Birinci duvar 360 cm, ikinci duvar 300 cm. Evye pencerenin altında, köşede 60 cm buzdolabı, bulaşık makinesi evyenin yanında.',
 'ai.f1.go': 'Tasarım oluştur', 'ai.f1.make': 'Yeni proje olarak aç', 'ai.f1.drop': 'Vazgeç', 'ai.draftName': 'Yapay zekâ taslağı',
 'ai.f1.wall': 'Duvar {n}: {len} cm', 'ai.f1.over': 'Duvar {n}, {row} sıra: {x} cm fazla — ölçüleri kontrol edin', 'ai.f1.free': 'Duvar {n}, {row} sıra: {x} cm boş kalıyor', 'ai.f1.skipped': '{n} öğe geçersiz olduğu için atlandı.',
 'ai.row.base': 'alt', 'ai.row.upper': 'üst',
-'ai.f2.title': '2) Fotoğraftan ölçü okuma', 'ai.f2.hint': 'Elle çizilmiş krokinin, defter sayfasının veya metrenin fotoğrafını seçin. Yalnızca yazılı rakamlar okunur; boyut tahmini yapılmaz. Sonuçları siz düzeltir ve onaylarsınız.',
+'ai.f2.title': '2) Fotoğraftan ölçü okuma', 'ai.f2.hint': 'Elle çizilmiş krokinin, defter sayfasının veya metrenin fotoğrafını seçin. Yapay zekâya yalnızca yazılı rakamları okuması, boyut tahmin etmemesi söylenir; yine de yanılabilir. Sonuçları siz düzeltir ve onaylarsınız.',
 'ai.f2.pick': 'Fotoğraf seç', 'ai.f2.apply': 'Seçilenleri projeye uygula', 'ai.f2.target': 'Uygulanacak proje: {n}', 'ai.f2.conf': 'Okuma güveni: {c}', 'ai.f2.conf.low': 'düşük', 'ai.f2.conf.medium': 'orta', 'ai.f2.conf.high': 'yüksek',
 'ai.f2.lenLbl': 'Duvar {n} uzunluğu (cm)', 'ai.f2.noWall': 'Bu projede böyle bir duvar yok', 'ai.f2.use': 'Uygula', 'ai.f2.x': 'Soldan (cm)', 'ai.f2.w': 'Genişlik', 'ai.f2.h': 'Yükseklik', 'ai.f2.sill': 'Zeminden', 'ai.f2.wall': 'Duvar', 'ai.f2.type': 'Tür',
 'ai.f2.missing': 'Soldan ve genişlik değerleri boş olan engel uygulanmaz.', 'ai.f2.none': 'Uygulanacak bir şey seçilmedi.', 'ai.f2.confirm': 'Seçilen ölçüler "{n}" projesine yazılacak. Devam edilsin mi?',
@@ -3096,8 +3109,8 @@ async function aiHandlePhoto(file) {
   aiRun('photo', async () => {
     const r = await aiCall({ system: AI.MEASURE_SYSTEM, user: 'Read the measurements written in this image.', json: true, image: { mime: img.mime, b64: img.b64 } }, AI.validateMeasures);
     const d = r.data; aiui.thumb = img.url; aiui.used.photo = aiUsedLine(r);
-    aiui.meas = { conf: d.confidence, notes: d.notes, walls: d.walls.map(w => ({ use: w.len != null, len: w.len || 0, label: w.label })),
-      obs: d.obstacles.map(b => { const df = OBS_DEF[b.type]; return { use: b.x != null && b.w != null, type: b.type, wall: b.wall, x: b.x || 0, w: b.w || 0, h: b.h != null ? b.h : df.h, sill: b.sill != null ? b.sill : df.sill }; }) };
+    aiui.meas = { conf: d.confidence, notes: d.notes, walls: d.walls.map(w => ({ use: w.len != null, len: w.len, label: w.label })),
+      obs: d.obstacles.map(b => { const df = OBS_DEF[b.type], nw = cur().walls.length, wall = Math.min(b.wall, nw - 1); return { use: b.x != null && b.w != null && b.wall < nw, type: b.type, wall, x: b.x, w: b.w, h: b.h != null ? b.h : df.h, sill: b.sill != null ? b.sill : df.sill }; }) };
   });
 }
 R.ai = () => {
@@ -3120,11 +3133,11 @@ R.ai = () => {
     h += `${aiui.thumb ? `<img src="${esc(aiui.thumb)}" alt="" style="max-width:100%;max-height:220px;border-radius:8px;margin-top:8px">` : ''}<div class="mut">${esc(aiui.used.photo || '')} · ${esc(tt('ai.f2.conf', { c: tt('ai.f2.conf.' + m.conf) }))}</div>${m.notes ? `<div class="mut">${esc(m.notes)}</div>` : ''}<div class="mut"><b>${esc(tt('ai.f2.target', { n: P.name || tt('proj.noName') }))}</b></div>`;
     m.walls.forEach((w, i) => {
       const has = i < P.walls.length;
-      h += `<div class="it">${CHK(`A.meas.walls.${i}.use`, w.use && has, esc(tt('ai.f2.lenLbl', { n: i + 1 })) + (w.label ? ' · ' + esc(w.label) : ''))}${F(tt('ai.f2.lenLbl', { n: i + 1 }), I(`A.meas.walls.${i}.len`, w.len ? w.len : '', { ph: '?' }))}${has ? '' : `<div class="mut">${esc(tt('ai.f2.noWall'))}</div>`}</div>`;
+      h += `<div class="it">${CHK(`A.meas.walls.${i}.use`, w.use && has, esc(tt('ai.f2.lenLbl', { n: i + 1 })) + (w.label ? ' · ' + esc(w.label) : ''))}${F(tt('ai.f2.lenLbl', { n: i + 1 }), I(`A.meas.walls.${i}.len`, w.len == null ? '' : w.len, { ph: '?' }))}${has ? '' : `<div class="mut">${esc(tt('ai.f2.noWall'))}</div>`}</div>`;
     });
     m.obs.forEach((b, i) => {
       h += `<div class="it">${CHK(`A.meas.obs.${i}.use`, b.use, '<b>' + esc(tt('ai.f2.use')) + '</b>')}<div class="grid2">${F(tt('ai.f2.type'), SEL(`A.meas.obs.${i}.type`, b.type, ['window', 'door', 'column', 'pipe', 'outlet'].map(k => [k, tt('obs.' + k)])))}${F(tt('ai.f2.wall'), SEL(`A.meas.obs.${i}.wall`, b.wall, P.walls.map((_, k) => [k, String(k + 1)])))}
-        ${F(tt('ai.f2.x'), I(`A.meas.obs.${i}.x`, b.x || '', { ph: '?' }))}${F(tt('ai.f2.w'), I(`A.meas.obs.${i}.w`, b.w || '', { ph: '?' }))}${F(tt('ai.f2.h'), I(`A.meas.obs.${i}.h`, b.h))}${F(tt('ai.f2.sill'), I(`A.meas.obs.${i}.sill`, b.sill))}</div></div>`;
+        ${F(tt('ai.f2.x'), I(`A.meas.obs.${i}.x`, b.x == null ? '' : b.x, { ph: '?' }))}${F(tt('ai.f2.w'), I(`A.meas.obs.${i}.w`, b.w == null ? '' : b.w, { ph: '?' }))}${F(tt('ai.f2.h'), I(`A.meas.obs.${i}.h`, b.h))}${F(tt('ai.f2.sill'), I(`A.meas.obs.${i}.sill`, b.sill))}</div></div>`;
     });
     if (m.obs.length) h += `<div class="mut">${esc(tt('ai.f2.missing'))}</div>`;
     h += `<div class="row">${BTN('p', 'aiApplyMeas', tt('ai.f2.apply'))}${BTN('s', 'aiDropMeas', tt('ai.f2.drop'))}</div>`;
@@ -3192,7 +3205,8 @@ function onChange(e) {
   ref.o[ref.k] = v;
   if (b.startsWith('P.')) cur().updated = Date.now();
   const hk = el.dataset.after; if (hk && HOOK[hk]) HOOK[hk](el, v);
-  if (/^A\./.test(b) || /^S\.ai\.slots\.\d+\.(key|model|modelV|base)$/.test(b)) { save(); return; } /* no re-render: keeps a following button tap from being lost */
+  if (/^S\.ai\.slots\.\d+\.(key|model|modelV|base)$/.test(b)) { delete aiui.test[+b.split('.')[3]]; save(); return; }
+  if (/^A\./.test(b)) { if (/^A\.meas\./.test(b) && el.dataset.t === 'n' && !String(el.value).trim()) ref.o[ref.k] = null; save(); return; } /* no re-render: keeps a following button tap from being lost */ /* no re-render: keeps a following button tap from being lost */
   save(); render();
 }
 let pend = null;
@@ -3306,10 +3320,10 @@ async function handlePhoto(file) {
 const ACT = {
   tab(d) { if (d.v === 'ai' && !S.ai.on) return; ui.tab = d.v; fullRender(); window.scrollTo(0, 0); },
   async aiTest(d) {
-    const i = +d.i; if (!S.ai.slots[i]) return;
+    const i = +d.i; if (!S.ai.slots[i] || (aiui.test[i] && aiui.test[i].busy)) return;
     aiui.test[i] = { busy: true }; render();
     try {
-      AI.reset();
+      AI.reset(i);
       const one = S.ai.slots.map((s, j) => j === i ? s : Object.assign({}, s, { key: '' }));
       const r = await AI.run(one, { user: 'Return exactly this JSON and nothing else: {"ok":true}', json: true }, { validate: o => o && o.ok ? { value: o } : { error: 'x' } });
       S.ai.slots[i].ok = r.model; save(); aiui.test[i] = { ok: true, text: tt('ai.testOk', { m: r.model }) };
@@ -3319,7 +3333,7 @@ const ACT = {
     }
     if (ui.tab === 'settings') render();
   },
-  aiClear(d) { const s = S.ai.slots[+d.i]; if (!s || !window.confirm(tt('ai.clearAsk'))) return; S.ai.slots[+d.i] = AI.newSlot(); delete aiui.test[+d.i]; AI.reset(); save(); render(); },
+  aiClear(d) { const s = S.ai.slots[+d.i]; if (!s || !window.confirm(tt('ai.clearAsk'))) return; S.ai.slots[+d.i] = AI.newSlot(); delete aiui.test[+d.i]; AI.reset(+d.i); save(); render(); },
   aiDesign() {
     const el = $('#aiText'); if (el) aiui.text = el.value;
     const txt = aiui.text.trim().slice(0, 900); if (txt.length < 8) { toast(tt('ai.tooShort')); return; }
@@ -3347,7 +3361,7 @@ const ACT = {
     wl.forEach(x => { P.walls[x.i].len = M.r1(M.num(x.w.len)); a++; });
     ob.forEach(o => {
       const wi = Math.round(M.num(o.wall)), W = P.walls[wi], x = M.num(o.x), w = M.num(o.w);
-      if (!W || !(w >= 3) || !(x >= 0) || o.x === '' || o.w === '' || x + w > M.num(W.len) + 0.5) { c++; return; }
+      if (!W || o.x == null || o.w == null || !(w >= 3) || !(x >= 0) || x + w > M.num(W.len) + 0.5) { c++; return; }
       W.obs.push({ type: o.type, x: M.r1(x), w: M.r1(w), h: M.r1(M.num(o.h)), sill: M.r1(M.num(o.sill)), depth: 0 }); b++;
     });
     P.updated = Date.now(); aiui.meas = null; aiui.thumb = ''; save(); ui.tab = 'walls'; ui.wall = 0; fullRender(); window.scrollTo(0, 0);
@@ -3356,17 +3370,17 @@ const ACT = {
   aiQuote() {
     const P = cur(); const res = calc(P); const want = aiui.price && res.quote.total > 0;
     const facts = AI.quoteFacts(P, res, { tone: aiui.tone, sender: S.shop.name, price: want ? res.quote.total : null, priceText: want ? moneyTxt(res.quote.total) : '', days: P.quote.valid, delivery: P.quote.delivery }, M);
-    const wantDigits = want ? moneyTxt(res.quote.total).replace(/\D/g, '') : '';
+    const dg = t => String(t).replace(/[.,]0{1,2}(?!\d)/g, '').replace(/\D/g, ''); const wantDigits = want ? dg(moneyTxt(res.quote.total)) : '';
     const check = o => {
       const q = AI.validateQuote(o); if (q.error) return q;
-      const prices = q.value.message.match(/\d[\d.,\s]*\s*(?:TL|₺|USD|\$|€|EUR|dolar|lira)/gi) || [];
+      const prices = q.value.message.match(/(?:TL|₺|USD|\$|€|EUR|LBP|L\.L\.)\s*\d[\d.,]*|\d[\d.,\s]*\s*(?:TL|₺|USD|\$|€|EUR|LBP|L\.L\.|dolar|lira)/gi) || [];
       if (!want && prices.length) return { error: 'unexpected price' };
-      if (want && prices.some(x => x.replace(/\D/g, '') !== wantDigits)) return { error: 'price mismatch' };
+      if (want && prices.some(x => dg(x) !== wantDigits)) return { error: 'price mismatch' };
       return q;
     };
     aiRun('quote', async () => {
       const r = await aiCall({ system: AI.QUOTE_SYSTEM, user: JSON.stringify(facts), json: true }, check);
-      aiui.msg = r.data.message.replace(/\{MUSTERI\}/g, aiui.cust.trim()).replace(/\s+,/g, ',').replace(/[ \t]{2,}/g, ' '); aiui.used.quote = aiUsedLine(r);
+      const nm = String(aiui.cust || '').trim(); aiui.msg = r.data.message.replace(/\{MUSTERI\}/g, () => nm).replace(/\s+,/g, ',').replace(/[ \t]{2,}/g, ' '); aiui.used.quote = aiUsedLine(r);
     });
   },
   aiShareMsg() { const el = $('#aiMsg'); shareTextOut(el ? el.value : aiui.msg); },
